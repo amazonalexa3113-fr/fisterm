@@ -1,0 +1,68 @@
+#!/bin/bash
+set -e
+
+if [ "$(uname -s)" != "Linux" ]; then
+    echo "error: plscompWindows can only be run on Linux or WSL" >&2
+    exit 1
+fi
+
+if ! command -v cmake >/dev/null 2>&1; then
+    echo "error: cmake is required" >&2
+    exit 1
+fi
+
+if ! command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1 || \
+   ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+    echo "error: MinGW-w64 cross-compiler (x86_64-w64-mingw32-g++) is required" >&2
+    echo "  Arch:   sudo pacman -S --needed mingw-w64-gcc" >&2
+    echo "  Ubuntu: sudo apt install g++-mingw-w64-x86-64" >&2
+    exit 1
+fi
+
+MINGW_PREFIX="${MINGW_PREFIX:-/usr/x86_64-w64-mingw32}"
+PREFIX_PATHS="${MINGW_PREFIX}"
+PKG_LIBDIR="${MINGW_PREFIX}/lib/pkgconfig"
+
+if [ -n "${WINDOWS_DEPS_DIR:-}" ]; then
+    PREFIX_PATHS="${WINDOWS_DEPS_DIR};${PREFIX_PATHS}"
+    if [ -d "${WINDOWS_DEPS_DIR}/lib/pkgconfig" ]; then
+        PKG_LIBDIR="${WINDOWS_DEPS_DIR}/lib/pkgconfig:${PKG_LIBDIR}"
+    fi
+fi
+
+export PKG_CONFIG_LIBDIR="${PKG_LIBDIR}"
+export PKG_CONFIG_PATH=""
+
+echo "building the app for windows (x86_64-w64-mingw32) using cmake"
+
+CMAKE_ARGS=(
+    -S .
+    -B build/windows
+    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_SYSTEM_NAME=Windows
+    -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc
+    -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
+    -DCMAKE_FIND_ROOT_PATH="${PREFIX_PATHS}"
+    -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER
+    -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY
+    -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
+    -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY
+)
+
+if command -v x86_64-w64-mingw32-windres >/dev/null 2>&1; then
+    CMAKE_ARGS+=(-DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres)
+fi
+
+if [ -n "${WINDOWS_DEPS_DIR:-}" ]; then
+    CMAKE_ARGS+=(-DCMAKE_PREFIX_PATH="${WINDOWS_DEPS_DIR}")
+fi
+
+if ! cmake "${CMAKE_ARGS[@]}"; then
+    echo "" >&2
+    echo "error: Windows dependencies (SDL2, SDL2_ttf, libvterm) were not found in ${MINGW_PREFIX}" >&2
+    echo "Install MinGW SDL2/SDL2_ttf/libvterm or set WINDOWS_DEPS_DIR=/path/to/mingw-deps" >&2
+    exit 1
+fi
+
+echo "cmake --build build/windows -j$(nproc)"
+cmake --build build/windows -j"$(nproc)"

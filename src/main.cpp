@@ -1,12 +1,22 @@
 #include <SDL.h>
 #include <SDL_ttf.h>
+
+#if defined(_WIN32)
+#include <filesystem>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreText/CoreText.h>
+#include <filesystem>
+#else
 #include <fontconfig/fontconfig.h>
+#endif
 
 #include "PTY.hpp"
 #include "Renderer.hpp"
 #include "Terminal.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -38,6 +48,68 @@ struct App
     Uint32 cursorBlinkPhase = 0;
 };
 
+#if defined(_WIN32)
+std::string findSystemFont()
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    if (const char* localAppData = std::getenv("LOCALAPPDATA"))
+    {
+        const fs::path userFonts = fs::path(localAppData) / "Microsoft" / "Windows" / "Fonts";
+        for (const char* name : {"CascadiaMono.ttf", "CascadiaCode.ttf"})
+        {
+            const fs::path candidate = userFonts / name;
+            if (fs::exists(candidate, ec))
+                return candidate.string();
+        }
+    }
+
+    const char* winDir = std::getenv("WINDIR");
+    const fs::path systemFonts = fs::path(winDir && *winDir ? winDir : "C:\\Windows") / "Fonts";
+    for (const char* name : {"consola.ttf", "lucon.ttf", "cour.ttf"})
+    {
+        const fs::path candidate = systemFonts / name;
+        if (fs::exists(candidate, ec))
+            return candidate.string();
+    }
+
+    return {};
+}
+#elif defined(__APPLE__)
+std::string findSystemFont()
+{
+    if (CTFontRef ctFont = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, 0.0, nullptr))
+    {
+        std::string resolved;
+        if (CFURLRef url = static_cast<CFURLRef>(CTFontCopyAttribute(ctFont, kCTFontURLAttribute)))
+        {
+            char buffer[4096]{};
+            if (CFURLGetFileSystemRepresentation(url, true,
+                    reinterpret_cast<UInt8*>(buffer), sizeof(buffer)))
+                resolved = buffer;
+            CFRelease(url);
+        }
+        CFRelease(ctFont);
+        if (!resolved.empty())
+            return resolved;
+    }
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (const char* path : {
+             "/System/Library/Fonts/Menlo.ttc",
+             "/System/Library/Fonts/SFNSMono.ttf",
+             "/System/Library/Fonts/Monaco.ttf",
+             "/Library/Fonts/Courier New.ttf"})
+    {
+        if (fs::exists(path, ec))
+            return path;
+    }
+
+    return {};
+}
+#else
 std::string findSystemFont()
 {
     FcPattern* pattern = FcPatternCreate();
@@ -61,6 +133,7 @@ std::string findSystemFont()
     FcPatternDestroy(pattern);
     return path;
 }
+#endif
 
 void computeGrid(const App& app, int& columns, int& rows)
 {
@@ -219,8 +292,25 @@ void handleKey(App& app, const SDL_KeyboardEvent& key)
         return;
     }
 
-    // Copy: Ctrl+C with a selection (or Ctrl+Shift+C). Without a selection,
-    // plain Ctrl+C still falls through and sends ^C to the program.
+    // Copy: Ctrl+C with a selection (or Ctrl+Shift+C; Cmd+C on macOS). Without
+    // a selection, plain Ctrl+C still falls through and sends ^C to the program.
+    const bool cmd = (mods & KMOD_GUI) != 0;
+#ifdef __APPLE__
+    if (cmd && code == SDLK_c)
+    {
+        if (app.terminal.HasSelection())
+            copySelection(app);
+        return;
+    }
+    if (cmd && code == SDLK_v)
+    {
+        pasteClipboard(app);
+        return;
+    }
+#else
+    (void)cmd;
+#endif
+
     if (ctrl && code == SDLK_c)
     {
         if (app.terminal.HasSelection())
@@ -446,7 +536,9 @@ void cleanup(App& app)
 
     TTF_Quit();
     SDL_Quit();
+#if !defined(_WIN32) && !defined(__APPLE__)
     FcFini();
+#endif
 }
 
 int fail(App& app, const char* message)
@@ -456,15 +548,20 @@ int fail(App& app, const char* message)
     return 1;
 }
 
-int main()
+int main(int argc, char* argv[])
 {
+    (void)argc;
+    (void)argv;
+
     App app;
 
+#if !defined(_WIN32) && !defined(__APPLE__)
     if (!FcInit())
     {
         std::cerr << "Fontconfig initialization failed\n";
         return 1;
     }
+#endif
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0)
         return fail(app, SDL_GetError());
@@ -512,9 +609,15 @@ int main()
         }))
         return fail(app, "Failed to initialize terminal");
 
+#ifdef _WIN32
+    const char* shell = std::getenv("COMSPEC");
+    if (!shell || !*shell)
+        shell = "cmd.exe";
+#else
     const char* shell = std::getenv("SHELL");
     if (!shell || !*shell)
         shell = "/bin/sh";
+#endif
 
     if (!app.pty.Start(shell, columns, rows))
         return fail(app, "Failed to start shell PTY");
@@ -525,9 +628,9 @@ int main()
 
     while (app.running)
     {
-        // Sleep until something happens (or 10 ms, to poll the PTY).
+        // Sleep until something happens (or 4 ms while fading, 10 ms idle).
         SDL_Event event;
-        if (SDL_WaitEventTimeout(&event, 10))
+        if (SDL_WaitEventTimeout(&event, app.display.IsAnimating() ? 4 : 10))
         {
             do
             {
@@ -537,7 +640,7 @@ int main()
 
         for (int i = 0; i < MAX_READS_PER_FRAME; ++i)
         {
-            const ssize_t count = app.pty.Read(buffer, sizeof(buffer));
+            const std::ptrdiff_t count = app.pty.Read(buffer, sizeof(buffer));
             if (count <= 0)
                 break;
             app.terminal.ReceiveOutput(buffer, static_cast<size_t>(count));
@@ -550,17 +653,25 @@ int main()
 
         updateTitle(app);
 
-        if (app.terminal.IsCursorBlinking())
+        if (app.terminal.IsCursorVisible() && app.terminal.IsCursorBlinking())
         {
-            const Uint32 phase = SDL_GetTicks() / 500;
-            if (phase != app.cursorBlinkPhase)
+            int cursorRow = 0;
+            int cursorColumn = 0;
+            app.terminal.GetCursor(cursorRow, cursorColumn);
+            cursorRow += app.terminal.GetViewOffset();
+            if (cursorRow >= 0 && cursorRow < app.terminal.GetRows() &&
+                cursorColumn >= 0 && cursorColumn < app.terminal.GetColumns())
             {
-                app.cursorBlinkPhase = phase;
-                app.needRedraw = true;
+                const Uint32 phase = SDL_GetTicks() / 500;
+                if (phase != app.cursorBlinkPhase)
+                {
+                    app.cursorBlinkPhase = phase;
+                    app.needRedraw = true;
+                }
             }
         }
 
-        if (app.needRedraw || app.terminal.HasDamage())
+        if (app.needRedraw || app.terminal.HasDamage() || app.display.IsAnimating())
         {
             app.display.Render(app.terminal);
             app.needRedraw = false;

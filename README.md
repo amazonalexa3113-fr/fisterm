@@ -57,3 +57,15 @@ fisterm/
     ├── Terminal.cpp
     └── Terminal.hpp
 ```
+
+# HOW TO MODIFY THE FADE IN/OUT DURATION
+
+edit the file `src/Renderer.hpp` and look for 
+
+```cpp
+public:
+    static constexpr Uint32 FADE_IN_MS = 100; // fade in duration in milleseconds
+    static constexpr Uint32 FADE_OUT_MS = 300; // fade out duration in milleseconds
+```
+
+modify only the number at the end of the line, and ur good :D

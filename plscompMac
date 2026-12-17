@@ -1,0 +1,115 @@
+#!/bin/bash
+set -e
+
+if [ "$(uname -s)" != "Linux" ]; then
+    echo "error: plscompMac can only be run on Linux or WSL" >&2
+    exit 1
+fi
+
+if ! command -v cmake >/dev/null 2>&1; then
+    echo "error: cmake is required" >&2
+    exit 1
+fi
+
+if [ -n "${OSXCROSS_TARGET_DIR:-}" ] && [ -d "${OSXCROSS_TARGET_DIR}/bin" ]; then
+    export PATH="${OSXCROSS_TARGET_DIR}/bin:${PATH}"
+fi
+
+find_darwin_cxx() {
+    for candidate in \
+        "${MACOS_CXX:-}" \
+        oa64-clang++ \
+        o64-clang++ \
+        arm64-apple-darwin*-clang++ \
+        aarch64-apple-darwin*-clang++ \
+        x86_64-apple-darwin*-clang++; do
+        [ -z "${candidate}" ] && continue
+        if command -v "${candidate}" >/dev/null 2>&1; then
+            command -v "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_darwin_cc() {
+    for candidate in \
+        "${MACOS_CC:-}" \
+        oa64-clang \
+        o64-clang \
+        arm64-apple-darwin*-clang \
+        aarch64-apple-darwin*-clang \
+        x86_64-apple-darwin*-clang; do
+        [ -z "${candidate}" ] && continue
+        if command -v "${candidate}" >/dev/null 2>&1; then
+            command -v "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+CMAKE_ARGS=(
+    -S .
+    -B build/mac
+    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_SYSTEM_NAME=Darwin
+)
+
+if [ -n "${MACOS_TOOLCHAIN_FILE:-}" ]; then
+    CMAKE_ARGS+=(-DCMAKE_TOOLCHAIN_FILE="${MACOS_TOOLCHAIN_FILE}")
+else
+    CXX_BIN="$(find_darwin_cxx || true)"
+    CC_BIN="$(find_darwin_cc || true)"
+
+    if [ -z "${CXX_BIN}" ] || [ -z "${CC_BIN}" ]; then
+        echo "error: macOS cross-compiler (OSXCross) not found on Linux/WSL" >&2
+        echo "Install OSXCross and add its bin/ to PATH (or set OSXCROSS_TARGET_DIR / MACOS_TOOLCHAIN_FILE)," >&2
+        echo "and provide macOS SDL2, SDL2_ttf, and libvterm via MACOS_DEPS_DIR." >&2
+        exit 1
+    fi
+
+    if [ -z "${MACOS_ARCH:-}" ]; then
+        case "$(basename "${CXX_BIN}")" in
+            oa64-*|arm64-*|aarch64-*) MACOS_ARCH="arm64" ;;
+            *) MACOS_ARCH="x86_64" ;;
+        esac
+    fi
+
+    CMAKE_ARGS+=(
+        -DCMAKE_C_COMPILER="${CC_BIN}"
+        -DCMAKE_CXX_COMPILER="${CXX_BIN}"
+        -DCMAKE_OSX_ARCHITECTURES="${MACOS_ARCH}"
+    )
+
+    if [ -n "${MACOS_SYSROOT:-}" ]; then
+        CMAKE_ARGS+=(-DCMAKE_OSX_SYSROOT="${MACOS_SYSROOT}")
+    fi
+fi
+
+if [ -n "${MACOS_DEPS_DIR:-}" ]; then
+    CMAKE_ARGS+=(
+        -DCMAKE_PREFIX_PATH="${MACOS_DEPS_DIR}"
+        -DCMAKE_FIND_ROOT_PATH="${MACOS_DEPS_DIR}"
+        -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER
+        -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY
+        -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
+        -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY
+    )
+    if [ -d "${MACOS_DEPS_DIR}/lib/pkgconfig" ]; then
+        export PKG_CONFIG_LIBDIR="${MACOS_DEPS_DIR}/lib/pkgconfig"
+        export PKG_CONFIG_PATH=""
+    fi
+fi
+
+echo "building the app for macOS using cmake"
+
+if ! cmake "${CMAKE_ARGS[@]}"; then
+    echo "" >&2
+    echo "error: macOS dependencies (SDL2, SDL2_ttf, libvterm) were not found" >&2
+    echo "Set MACOS_DEPS_DIR=/path/to/macos-deps with SDL2, SDL2_ttf, and libvterm installed." >&2
+    exit 1
+fi
+
+echo "cmake --build build/mac -j$(nproc)"
+cmake --build build/mac -j"$(nproc)"
