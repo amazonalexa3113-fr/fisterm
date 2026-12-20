@@ -107,6 +107,7 @@ else()
         )
     elseif(WIN32)
         set_target_properties(fistermpromax PROPERTIES WIN32_EXECUTABLE TRUE)
+        target_link_libraries(fistermpromax PRIVATE advapi32)
     endif()
 endif()
 

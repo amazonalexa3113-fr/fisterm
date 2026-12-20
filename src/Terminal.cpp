@@ -32,7 +32,7 @@ void AppendUTF8(std::uint32_t codepoint, std::string& output)
         output += static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
         output += static_cast<char>(0x80 | (codepoint & 0x3F));
     }
-    else
+    else if (codepoint <= 0x10FFFF)
     {
         output += static_cast<char>(0xF0 | (codepoint >> 18));
         output += static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F));

@@ -17,16 +17,77 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <vector>
 
 constexpr int INITIAL_WIDTH = 960;
 constexpr int INITIAL_HEIGHT = 600;
-constexpr int PADDING = 12;
+constexpr int FONT_SIZE = 14;
 constexpr int WHEEL_LINES = 3;
 constexpr int MAX_READS_PER_FRAME = 64; // so `cat hugefile` can't starve the UI
+
+std::vector<std::uint32_t> decodeTextInput(const char* text)
+{
+    std::vector<std::uint32_t> result;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(text);
+    const std::size_t length = std::strlen(text);
+    for (std::size_t i = 0; i < length;)
+    {
+        const unsigned char first = bytes[i++];
+        if (first < 0x80)
+        {
+            result.push_back(first);
+            continue;
+        }
+        unsigned count = 0;
+        std::uint32_t cp = 0;
+        if (first >= 0xC2 && first <= 0xDF) { count = 1; cp = first & 0x1F; }
+        else if (first >= 0xE0 && first <= 0xEF) { count = 2; cp = first & 0x0F; }
+        else if (first >= 0xF0 && first <= 0xF4) { count = 3; cp = first & 0x07; }
+        else { result.push_back(0xFFFD); continue; }
+
+        const std::size_t start = i;
+        bool valid = i + count <= length;
+        for (unsigned n = 0; valid && n < count; ++n)
+        {
+            const unsigned char next = bytes[i + n];
+            valid = (next & 0xC0) == 0x80 &&
+                !(n == 0 && ((first == 0xE0 && next < 0xA0) ||
+                             (first == 0xED && next >= 0xA0) ||
+                             (first == 0xF0 && next < 0x90) ||
+                             (first == 0xF4 && next >= 0x90)));
+            if (valid)
+                cp = (cp << 6) | (next & 0x3F);
+        }
+        if (!valid)
+        {
+            result.push_back(0xFFFD);
+            i = start;
+        }
+        else
+        {
+            result.push_back(cp);
+            i += count;
+        }
+    }
+    return result;
+}
+
+struct Tab
+{
+    Terminal terminal;
+    PTY pty;
+    Renderer::ViewState viewState;
+    std::string lastTitle = Terminal::DEFAULT_TITLE;
+    bool selecting = false; // left button held, dragging a selection
+    bool mouseButtonReported = false;
+    Uint32 cursorBlinkPhase = 0;
+};
 
 struct App
 {
@@ -34,8 +95,10 @@ struct App
     SDL_Renderer* renderer = nullptr;
     TTF_Font* font = nullptr;
     Renderer display;
-    Terminal terminal;
-    PTY pty;
+
+    std::vector<std::unique_ptr<Tab>> tabs;
+    std::vector<Renderer::TabRenderItem> tabRenderItems;
+    std::size_t activeTabIndex = 0;
 
     int cellWidth = 10;
     int cellHeight = 20;
@@ -43,9 +106,6 @@ struct App
 
     bool running = true;
     bool needRedraw = true;
-    bool selecting = false; // left button held, dragging a selection
-    bool mouseButtonReported = false;
-    Uint32 cursorBlinkPhase = 0;
 };
 
 #if defined(_WIN32)
@@ -135,36 +195,212 @@ std::string findSystemFont()
 }
 #endif
 
+const char* getDefaultShell()
+{
+#ifdef _WIN32
+    const char* shell = std::getenv("COMSPEC");
+    return (shell && *shell) ? shell : "cmd.exe";
+#else
+    const char* shell = std::getenv("SHELL");
+    return (shell && *shell) ? shell : "/bin/sh";
+#endif
+}
+
+Tab* getActiveTab(App& app)
+{
+    if (app.tabs.empty() || app.activeTabIndex >= app.tabs.size())
+        return nullptr;
+    return app.tabs[app.activeTabIndex].get();
+}
+
+const Tab* getActiveTab(const App& app)
+{
+    if (app.tabs.empty() || app.activeTabIndex >= app.tabs.size())
+        return nullptr;
+    return app.tabs[app.activeTabIndex].get();
+}
+
+void getOutputSize(const App& app, int& width, int& height)
+{
+    width = 0;
+    height = 0;
+    if (app.renderer && SDL_GetRendererOutputSize(app.renderer, &width, &height) == 0 &&
+        width > 0 && height > 0)
+        return;
+    SDL_GetWindowSize(app.window, &width, &height);
+}
+
+int getTerminalAreaHeight(const App& app, int outputHeight)
+{
+    return std::max(0, outputHeight - app.display.GetTabBarHeight());
+}
+
 void computeGrid(const App& app, int& columns, int& rows)
 {
     int width = 0;
     int height = 0;
-    SDL_GetWindowSize(app.window, &width, &height);
-    columns = std::max(1, (width - PADDING * 2) / app.cellWidth);
-    rows = std::max(1, (height - PADDING * 2) / app.cellHeight);
+    getOutputSize(app, width, height);
+    const int terminalHeight = getTerminalAreaHeight(app, height);
+    columns = std::max(1, width / app.cellWidth);
+    rows = std::max(1, terminalHeight / app.cellHeight);
 }
 
-void updateSize(App& app)
+void syncTabSize(const App& app, Tab& tab)
 {
     int columns = 0;
     int rows = 0;
     computeGrid(app, columns, rows);
-    if (rows != app.terminal.GetRows() || columns != app.terminal.GetColumns())
+    if (rows != tab.terminal.GetRows() || columns != tab.terminal.GetColumns())
     {
-        app.terminal.Resize(rows, columns);
-        app.pty.Resize(columns, rows);
+        tab.terminal.Resize(rows, columns);
+        tab.pty.Resize(columns, rows);
     }
+}
+
+void updateSize(App& app)
+{
+    if (Tab* tab = getActiveTab(app))
+        syncTabSize(app, *tab);
     app.needRedraw = true;
 }
 
-void updateTitle(App& app)
+void updateWindowTitle(App& app, const std::string& title)
 {
-    const std::string& title = app.terminal.GetTitle();
-    if (title != app.windowTitle)
+    const std::string& effectiveTitle = title.empty()
+        ? std::string(Terminal::DEFAULT_TITLE)
+        : title;
+    if (effectiveTitle != app.windowTitle)
     {
-        app.windowTitle = title;
+        app.windowTitle = effectiveTitle;
         SDL_SetWindowTitle(app.window, app.windowTitle.c_str());
     }
+}
+
+void syncTitles(App& app)
+{
+    for (std::size_t i = 0; i < app.tabs.size(); ++i)
+    {
+        Tab& tab = *app.tabs[i];
+        const std::string& title = tab.terminal.GetTitle();
+        if (title != tab.lastTitle)
+        {
+            tab.lastTitle = title;
+            app.needRedraw = true;
+        }
+        if (i == app.activeTabIndex)
+            updateWindowTitle(app, title);
+    }
+}
+
+bool createTab(App& app, bool makeActive)
+{
+    int columns = 80;
+    int rows = 24;
+    computeGrid(app, columns, rows);
+
+    auto tab = std::make_unique<Tab>();
+    Tab* tabPtr = tab.get();
+
+    if (!tab->terminal.Initialize(rows, columns, [tabPtr](const char* data, size_t size) {
+            tabPtr->pty.Write(data, size);
+        }))
+        return false;
+
+    if (!tab->pty.Start(getDefaultShell(), columns, rows))
+    {
+        tab->terminal.Shutdown();
+        return false;
+    }
+
+    tab->lastTitle = tab->terminal.GetTitle();
+    app.tabs.push_back(std::move(tab));
+
+    if (makeActive)
+    {
+        if (app.tabs.size() > 1 && app.activeTabIndex < app.tabs.size() - 1)
+            app.tabs[app.activeTabIndex]->selecting = false;
+        app.activeTabIndex = app.tabs.size() - 1;
+        updateWindowTitle(app, app.tabs[app.activeTabIndex]->terminal.GetTitle());
+    }
+
+    app.needRedraw = true;
+    return true;
+}
+
+void closeTab(App& app, std::size_t index)
+{
+    if (index >= app.tabs.size())
+        return;
+
+    Tab& target = *app.tabs[index];
+    target.pty.Stop();
+    target.terminal.Shutdown();
+    app.display.DestroyViewState(target.viewState);
+    app.tabs.erase(app.tabs.begin() + static_cast<std::ptrdiff_t>(index));
+
+    if (app.tabs.empty())
+    {
+        app.activeTabIndex = 0;
+        app.running = false;
+        return;
+    }
+
+    if (index < app.activeTabIndex)
+        --app.activeTabIndex;
+    else if (app.activeTabIndex >= app.tabs.size())
+        app.activeTabIndex = app.tabs.size() - 1;
+
+    Tab& nextActive = *app.tabs[app.activeTabIndex];
+    syncTabSize(app, nextActive);
+    updateWindowTitle(app, nextActive.terminal.GetTitle());
+    app.needRedraw = true;
+}
+
+void switchTab(App& app, std::size_t nextIndex)
+{
+    if (nextIndex >= app.tabs.size() || nextIndex == app.activeTabIndex)
+        return;
+
+    if (Tab* prev = getActiveTab(app))
+        prev->selecting = false;
+
+    app.activeTabIndex = nextIndex;
+    Tab& active = *app.tabs[app.activeTabIndex];
+    syncTabSize(app, active);
+    updateWindowTitle(app, active.terminal.GetTitle());
+    app.needRedraw = true;
+}
+
+bool tabIndexAt(const App& app, int x, int y, std::size_t& outIndex)
+{
+    if (app.tabs.empty())
+        return false;
+
+    int width = 0;
+    int height = 0;
+    getOutputSize(app, width, height);
+    const int terminalHeight = getTerminalAreaHeight(app, height);
+
+    if (x < 0 || x >= width || y < terminalHeight || y >= height)
+        return false;
+
+    const int count = static_cast<int>(app.tabs.size());
+    const int baseWidth = width / count;
+    const int extraPixels = width % count;
+
+    int tabX = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        const int tabWidth = baseWidth + (i < extraPixels ? 1 : 0);
+        if (x >= tabX && x < tabX + tabWidth)
+        {
+            outIndex = static_cast<std::size_t>(i);
+            return true;
+        }
+        tabX += tabWidth;
+    }
+
+    return false;
 }
 
 VTermModifier toVTermMods(Uint16 sdlMods)
@@ -248,32 +484,30 @@ constexpr bool ALT_SENDS_ESC = false; // Option composes characters on macOS
 constexpr bool ALT_SENDS_ESC = true;
 #endif
 
-void cellAt(const App& app, int x, int y, int& row, int& column)
+void cellAt(const Tab& tab, const App& app, int x, int y, int& row, int& column)
 {
-    row = std::clamp((y - PADDING) / app.cellHeight, 0, std::max(0, app.terminal.GetRows() - 1));
-    column = std::clamp((x - PADDING) / app.cellWidth, 0, std::max(0, app.terminal.GetColumns() - 1));
-    if (y < PADDING)
-        row = 0;
-    if (x < PADDING)
-        column = 0;
+    const int maxRow = std::max(0, tab.terminal.GetRows() - 1);
+    const int maxCol = std::max(0, tab.terminal.GetColumns() - 1);
+    row = y < 0 ? 0 : std::clamp(y / app.cellHeight, 0, maxRow);
+    column = x < 0 ? 0 : std::clamp(x / app.cellWidth, 0, maxCol);
 }
 
-void copySelection(App& app)
+void copySelection(Tab& tab)
 {
-    const std::string text = app.terminal.GetSelectedText();
+    const std::string text = tab.terminal.GetSelectedText();
     if (!text.empty())
         SDL_SetClipboardText(text.c_str());
-    app.terminal.ClearSelection();
+    tab.terminal.ClearSelection();
 }
 
-void pasteClipboard(App& app)
+void pasteClipboard(Tab& tab)
 {
     if (!SDL_HasClipboardText())
         return;
 
     if (char* text = SDL_GetClipboardText())
     {
-        app.terminal.Paste(text);
+        tab.terminal.Paste(text);
         SDL_free(text);
     }
 }
@@ -283,12 +517,41 @@ void handleKey(App& app, const SDL_KeyboardEvent& key)
     const SDL_Keycode code = key.keysym.sym;
     const Uint16 mods = key.keysym.mod;
     const bool ctrl = (mods & KMOD_CTRL) != 0;
+    const bool shift = (mods & KMOD_SHIFT) != 0;
+
+    // Tab management shortcuts (handled before terminal forwarding).
+    if (ctrl && shift && code == SDLK_t)
+    {
+        createTab(app, true);
+        return;
+    }
+    if (ctrl && shift && code == SDLK_w)
+    {
+        closeTab(app, app.activeTabIndex);
+        return;
+    }
+    if (ctrl && code == SDLK_TAB)
+    {
+        if (app.tabs.size() > 1)
+        {
+            const std::size_t count = app.tabs.size();
+            const std::size_t next = shift
+                ? (app.activeTabIndex + count - 1) % count
+                : (app.activeTabIndex + 1) % count;
+            switchTab(app, next);
+        }
+        return;
+    }
+
+    Tab* tab = getActiveTab(app);
+    if (!tab)
+        return;
 
     // Shift+PageUp/PageDown scroll the view instead of going to the program.
-    if ((mods & KMOD_SHIFT) && (code == SDLK_PAGEUP || code == SDLK_PAGEDOWN))
+    if (shift && (code == SDLK_PAGEUP || code == SDLK_PAGEDOWN))
     {
-        const int page = std::max(1, app.terminal.GetRows() - 1);
-        app.terminal.ScrollView(code == SDLK_PAGEUP ? page : -page);
+        const int page = std::max(1, tab->terminal.GetRows() - 1);
+        tab->terminal.ScrollView(code == SDLK_PAGEUP ? page : -page);
         return;
     }
 
@@ -298,13 +561,13 @@ void handleKey(App& app, const SDL_KeyboardEvent& key)
 #ifdef __APPLE__
     if (cmd && code == SDLK_c)
     {
-        if (app.terminal.HasSelection())
-            copySelection(app);
+        if (tab->terminal.HasSelection())
+            copySelection(*tab);
         return;
     }
     if (cmd && code == SDLK_v)
     {
-        pasteClipboard(app);
+        pasteClipboard(*tab);
         return;
     }
 #else
@@ -313,28 +576,28 @@ void handleKey(App& app, const SDL_KeyboardEvent& key)
 
     if (ctrl && code == SDLK_c)
     {
-        if (app.terminal.HasSelection())
+        if (tab->terminal.HasSelection())
         {
-            copySelection(app);
+            copySelection(*tab);
             return;
         }
-        if (mods & KMOD_SHIFT)
+        if (shift)
             return;
     }
 
     // Paste: Ctrl+V, Ctrl+Shift+V or Shift+Insert.
-    if ((ctrl && code == SDLK_v) || ((mods & KMOD_SHIFT) && code == SDLK_INSERT))
+    if ((ctrl && code == SDLK_v) || (shift && code == SDLK_INSERT))
     {
-        pasteClipboard(app);
+        pasteClipboard(*tab);
         return;
     }
 
     VTermKey special;
     if (mapSpecialKey(code, special))
     {
-        app.terminal.ClearSelection();
-        app.terminal.ScrollToBottom();
-        app.terminal.KeyboardKey(special, toVTermMods(mods));
+        tab->terminal.ClearSelection();
+        tab->terminal.ScrollToBottom();
+        tab->terminal.KeyboardKey(special, toVTermMods(mods));
         return;
     }
 
@@ -347,21 +610,15 @@ void handleKey(App& app, const SDL_KeyboardEvent& key)
 
         if (alt)
             bytes[length++] = '\033';
-        if (ctrl)
-        {
-            const int control = controlChar(code);
-            if (control < 0)
-                return;
-            bytes[length++] = static_cast<char>(control);
-        }
-        else
-        {
-            return;
-        }
 
-        app.terminal.ClearSelection();
-        app.terminal.ScrollToBottom();
-        app.terminal.SendInput(bytes, length);
+        const int control = controlChar(code);
+        if (control < 0)
+            return;
+        bytes[length++] = static_cast<char>(control);
+
+        tab->terminal.ClearSelection();
+        tab->terminal.ScrollToBottom();
+        tab->terminal.SendInput(bytes, length);
     }
 }
 
@@ -380,27 +637,54 @@ void handleEvent(App& app, const SDL_Event& event)
             break;
 
         case SDL_MOUSEWHEEL:
-            if (app.terminal.IsMouseReporting() && !(SDL_GetModState() & KMOD_SHIFT))
+        {
+            Tab* tab = getActiveTab(app);
+            if (!tab)
+                break;
+            if (tab->terminal.IsMouseReporting() && !(SDL_GetModState() & KMOD_SHIFT))
             {
                 const int direction = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED
                     ? -event.wheel.y : event.wheel.y;
                 const int button = direction > 0 ? 4 : 5;
                 int mouseX = 0, mouseY = 0, row = 0, column = 0;
                 SDL_GetMouseState(&mouseX, &mouseY);
-                cellAt(app, mouseX, mouseY, row, column);
-                app.terminal.MouseMove(row, column, toVTermMods(SDL_GetModState()));
+                cellAt(*tab, app, mouseX, mouseY, row, column);
+                tab->terminal.MouseMove(row, column, toVTermMods(SDL_GetModState()));
                 for (int i = 0; i < std::abs(direction); ++i)
-                    app.terminal.MouseButton(button, true, toVTermMods(SDL_GetModState()));
+                    tab->terminal.MouseButton(button, true, toVTermMods(SDL_GetModState()));
             }
             else
-                app.terminal.ScrollView((event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED
+            {
+                tab->terminal.ScrollView((event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED
                     ? -event.wheel.y : event.wheel.y) * WHEEL_LINES);
+            }
             break;
+        }
 
         case SDL_MOUSEBUTTONDOWN:
         {
+            if (event.button.button == SDL_BUTTON_LEFT)
+            {
+                std::size_t clickedTab = 0;
+                if (tabIndexAt(app, event.button.x, event.button.y, clickedTab))
+                {
+                    switchTab(app, clickedTab);
+                    break;
+                }
+            }
+
+            Tab* tab = getActiveTab(app);
+            if (!tab)
+                break;
+
+            int width = 0;
+            int height = 0;
+            getOutputSize(app, width, height);
+            if (event.button.y >= getTerminalAreaHeight(app, height))
+                break;
+
             const Uint16 mods = SDL_GetModState();
-            if (app.terminal.IsMouseReporting() && !(mods & KMOD_SHIFT))
+            if (tab->terminal.IsMouseReporting() && !(mods & KMOD_SHIFT))
             {
                 const int button = event.button.button == SDL_BUTTON_LEFT ? 1 :
                     event.button.button == SDL_BUTTON_MIDDLE ? 2 :
@@ -408,10 +692,10 @@ void handleEvent(App& app, const SDL_Event& event)
                 if (button)
                 {
                     int row, column;
-                    cellAt(app, event.button.x, event.button.y, row, column);
-                    app.terminal.MouseMove(row, column, toVTermMods(mods));
-                    app.terminal.MouseButton(button, true, toVTermMods(mods));
-                    app.mouseButtonReported = true;
+                    cellAt(*tab, app, event.button.x, event.button.y, row, column);
+                    tab->terminal.MouseMove(row, column, toVTermMods(mods));
+                    tab->terminal.MouseButton(button, true, toVTermMods(mods));
+                    tab->mouseButtonReported = true;
                     break;
                 }
             }
@@ -420,46 +704,59 @@ void handleEvent(App& app, const SDL_Event& event)
 
             int row = 0;
             int column = 0;
-            cellAt(app, event.button.x, event.button.y, row, column);
-            app.selecting = true;
-            app.terminal.BeginSelection(row, column);
+            cellAt(*tab, app, event.button.x, event.button.y, row, column);
+            tab->selecting = true;
+            tab->terminal.BeginSelection(row, column);
             break;
         }
 
         case SDL_MOUSEMOTION:
         {
-            if (app.terminal.IsMouseReporting() && !(SDL_GetModState() & KMOD_SHIFT) &&
-                !app.selecting)
-            {
-                int row, column;
-                cellAt(app, event.motion.x, event.motion.y, row, column);
-                app.terminal.MouseMove(row, column, toVTermMods(SDL_GetModState()));
-                if (!app.selecting)
-                    break;
-            }
-            if (!app.selecting || !(event.motion.state & SDL_BUTTON_LMASK))
+            Tab* tab = getActiveTab(app);
+            if (!tab)
                 break;
 
-            // Dragging past the top/bottom edge scrolls the history.
             int width = 0;
             int height = 0;
-            SDL_GetWindowSize(app.window, &width, &height);
-            if (event.motion.y < PADDING)
-                app.terminal.ScrollView(1);
-            else if (event.motion.y > height - PADDING)
-                app.terminal.ScrollView(-1);
+            getOutputSize(app, width, height);
+            const int terminalHeight = getTerminalAreaHeight(app, height);
+
+            if (tab->terminal.IsMouseReporting() && !(SDL_GetModState() & KMOD_SHIFT) &&
+                !tab->selecting)
+            {
+                if (event.motion.y < terminalHeight)
+                {
+                    int row, column;
+                    cellAt(*tab, app, event.motion.x, event.motion.y, row, column);
+                    tab->terminal.MouseMove(row, column, toVTermMods(SDL_GetModState()));
+                }
+                break;
+            }
+            if (!tab->selecting || !(event.motion.state & SDL_BUTTON_LMASK))
+                break;
+
+            // Dragging past the top/bottom edge of the terminal grid scrolls history.
+            if (event.motion.y < 0)
+                tab->terminal.ScrollView(1);
+            else if (event.motion.y >= terminalHeight)
+                tab->terminal.ScrollView(-1);
 
             int row = 0;
             int column = 0;
-            cellAt(app, event.motion.x, event.motion.y, row, column);
-            app.terminal.UpdateSelection(row, column);
+            cellAt(*tab, app, event.motion.x, std::min(event.motion.y, std::max(0, terminalHeight - 1)),
+                   row, column);
+            tab->terminal.UpdateSelection(row, column);
             break;
         }
 
         case SDL_MOUSEBUTTONUP:
         {
+            Tab* tab = getActiveTab(app);
+            if (!tab)
+                break;
+
             const Uint16 mods = SDL_GetModState();
-            if (app.mouseButtonReported)
+            if (tab->mouseButtonReported)
             {
                 const int button = event.button.button == SDL_BUTTON_LEFT ? 1 :
                     event.button.button == SDL_BUTTON_MIDDLE ? 2 :
@@ -467,14 +764,16 @@ void handleEvent(App& app, const SDL_Event& event)
                 if (button)
                 {
                     int row, column;
-                    cellAt(app, event.button.x, event.button.y, row, column);
-                    app.terminal.MouseMove(row, column, toVTermMods(mods));
-                    app.terminal.MouseButton(button, false, toVTermMods(mods));
+                    cellAt(*tab, app, event.button.x, event.button.y, row, column);
+                    tab->terminal.MouseMove(row, column, toVTermMods(mods));
+                    tab->terminal.MouseButton(button, false, toVTermMods(mods));
                 }
-                app.mouseButtonReported = false;
+                tab->mouseButtonReported = false;
             }
             else if (event.button.button == SDL_BUTTON_LEFT)
-                app.selecting = false;
+            {
+                tab->selecting = false;
+            }
             break;
         }
 
@@ -485,27 +784,15 @@ void handleEvent(App& app, const SDL_Event& event)
             if (mods & KMOD_CTRL)
                 break;
 
-            app.terminal.ClearSelection();
-            app.terminal.ScrollToBottom();
-            const auto* bytes = reinterpret_cast<const unsigned char*>(event.text.text);
-            const std::size_t length = std::strlen(event.text.text);
-            for (std::size_t i = 0; i < length;)
+            Tab* tab = getActiveTab(app);
+            if (!tab)
+                break;
+
+            tab->terminal.ClearSelection();
+            tab->terminal.ScrollToBottom();
+            for (const std::uint32_t codepoint : decodeTextInput(event.text.text))
             {
-                std::uint32_t codepoint = bytes[i++];
-                if ((codepoint & 0xE0) == 0xC0 && i < length)
-                    codepoint = ((codepoint & 0x1F) << 6) | (bytes[i++] & 0x3F);
-                else if ((codepoint & 0xF0) == 0xE0 && i + 1 < length)
-                {
-                    codepoint = ((codepoint & 0x0F) << 12) |
-                        ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F);
-                }
-                else if ((codepoint & 0xF8) == 0xF0 && i + 2 < length)
-                {
-                    codepoint = ((codepoint & 0x07) << 18) |
-                        ((bytes[i++] & 0x3F) << 12) |
-                        ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F);
-                }
-                app.terminal.KeyboardUnicode(codepoint,
+                tab->terminal.KeyboardUnicode(codepoint,
                     (mods & KMOD_ALT) && ALT_SENDS_ESC
                         ? toVTermMods(mods) : VTERM_MOD_NONE);
             }
@@ -523,8 +810,16 @@ void handleEvent(App& app, const SDL_Event& event)
 
 void cleanup(App& app)
 {
-    app.pty.Stop();
-    app.terminal.Shutdown();
+    for (auto& tab : app.tabs)
+    {
+        if (!tab)
+            continue;
+        tab->pty.Stop();
+        tab->terminal.Shutdown();
+        app.display.DestroyViewState(tab->viewState);
+    }
+    app.tabs.clear();
+    app.tabRenderItems.clear();
     app.display.Shutdown();
 
     if (app.font)
@@ -588,39 +883,21 @@ int main(int argc, char* argv[])
     if (fontPath.empty())
         return fail(app, "Could not resolve system monospace font");
 
-    app.font = TTF_OpenFont(fontPath.c_str(), 14);
+    app.font = TTF_OpenFont(fontPath.c_str(), FONT_SIZE);
     if (!app.font)
         return fail(app, TTF_GetError());
 
     TTF_SizeUTF8(app.font, "M", &app.cellWidth, nullptr);
     app.cellHeight = TTF_FontLineSkip(app.font);
+    app.cellWidth = std::max(1, app.cellWidth);
+    app.cellHeight = std::max(1, app.cellHeight);
 
-    if (!app.display.Initialize(app.renderer, app.font, PADDING,
+    if (!app.display.Initialize(app.renderer, app.font, FONT_SIZE,
                                 app.cellWidth, app.cellHeight))
         return fail(app, "Failed to initialize renderer");
 
-    // Start with the real window size so the shell never sees a wrong one.
-    int columns = 80;
-    int rows = 24;
-    computeGrid(app, columns, rows);
-
-    if (!app.terminal.Initialize(rows, columns, [&app](const char* data, size_t size) {
-            app.pty.Write(data, size);
-        }))
-        return fail(app, "Failed to initialize terminal");
-
-#ifdef _WIN32
-    const char* shell = std::getenv("COMSPEC");
-    if (!shell || !*shell)
-        shell = "cmd.exe";
-#else
-    const char* shell = std::getenv("SHELL");
-    if (!shell || !*shell)
-        shell = "/bin/sh";
-#endif
-
-    if (!app.pty.Start(shell, columns, rows))
-        return fail(app, "Failed to start shell PTY");
+    if (!createTab(app, true))
+        return fail(app, "Failed to initialize terminal tab");
 
     SDL_StartTextInput();
 
@@ -628,9 +905,12 @@ int main(int argc, char* argv[])
 
     while (app.running)
     {
+        const Tab* currentActive = getActiveTab(app);
+        const bool isAnimating = currentActive && currentActive->viewState.animating;
+
         // Sleep until something happens (or 4 ms while fading, 10 ms idle).
         SDL_Event event;
-        if (SDL_WaitEventTimeout(&event, app.display.IsAnimating() ? 4 : 10))
+        if (SDL_WaitEventTimeout(&event, isAnimating ? 4 : 10))
         {
             do
             {
@@ -638,42 +918,70 @@ int main(int argc, char* argv[])
             } while (SDL_PollEvent(&event));
         }
 
-        for (int i = 0; i < MAX_READS_PER_FRAME; ++i)
+        // Read PTY output for all tabs so background shells don't stall and titles stay fresh.
+        for (std::size_t t = 0; t < app.tabs.size(); ++t)
         {
-            const std::ptrdiff_t count = app.pty.Read(buffer, sizeof(buffer));
-            if (count <= 0)
-                break;
-            app.terminal.ReceiveOutput(buffer, static_cast<size_t>(count));
+            Tab& tab = *app.tabs[t];
+            for (int i = 0; i < MAX_READS_PER_FRAME; ++i)
+            {
+                const std::ptrdiff_t count = tab.pty.Read(buffer, sizeof(buffer));
+                if (count <= 0)
+                    break;
+                tab.terminal.ReceiveOutput(buffer, static_cast<size_t>(count));
+            }
+            tab.pty.Flush();
         }
 
-        app.pty.Flush();
+        // Close any tabs whose shell has exited.
+        for (std::size_t t = app.tabs.size(); t > 0; --t)
+        {
+            const std::size_t idx = t - 1;
+            if (!app.tabs[idx]->pty.IsRunning())
+                closeTab(app, idx);
+        }
 
-        if (!app.pty.IsRunning())
+        if (!app.running)
+            break;
+
+        syncTitles(app);
+
+        Tab* active = getActiveTab(app);
+        if (!active)
+        {
             app.running = false;
+            break;
+        }
 
-        updateTitle(app);
-
-        if (app.terminal.IsCursorVisible() && app.terminal.IsCursorBlinking())
+        if (active->terminal.IsCursorVisible() && active->terminal.IsCursorBlinking())
         {
             int cursorRow = 0;
             int cursorColumn = 0;
-            app.terminal.GetCursor(cursorRow, cursorColumn);
-            cursorRow += app.terminal.GetViewOffset();
-            if (cursorRow >= 0 && cursorRow < app.terminal.GetRows() &&
-                cursorColumn >= 0 && cursorColumn < app.terminal.GetColumns())
+            active->terminal.GetCursor(cursorRow, cursorColumn);
+            cursorRow += active->terminal.GetViewOffset();
+            if (cursorRow >= 0 && cursorRow < active->terminal.GetRows() &&
+                cursorColumn >= 0 && cursorColumn < active->terminal.GetColumns())
             {
                 const Uint32 phase = SDL_GetTicks() / 500;
-                if (phase != app.cursorBlinkPhase)
+                if (phase != active->cursorBlinkPhase)
                 {
-                    app.cursorBlinkPhase = phase;
+                    active->cursorBlinkPhase = phase;
                     app.needRedraw = true;
                 }
             }
         }
 
-        if (app.needRedraw || app.terminal.HasDamage() || app.display.IsAnimating())
+        if (app.needRedraw || active->terminal.HasDamage() || active->viewState.animating)
         {
-            app.display.Render(app.terminal);
+            app.tabRenderItems.resize(app.tabs.size());
+            for (std::size_t i = 0; i < app.tabs.size(); ++i)
+            {
+                app.tabRenderItems[i].title = &app.tabs[i]->terminal.GetTitle();
+                app.tabRenderItems[i].viewState = &app.tabs[i]->viewState;
+            }
+            app.display.Render(active->terminal, active->viewState,
+                               app.tabRenderItems.data(),
+                               app.tabRenderItems.size(),
+                               app.activeTabIndex);
             app.needRedraw = false;
         }
     }
