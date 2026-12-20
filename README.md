@@ -14,6 +14,7 @@ fisterm is a terminal emulator project focused on providing a simple, functional
 - command execution
 - true-color support
 - unicode characters support (not just ANSI)
+- tabbing system
 - that's it lmfao
 
 ## requirements
